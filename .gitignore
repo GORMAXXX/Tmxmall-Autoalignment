@@ -1,0 +1,6 @@
+*.xlsx
+*.docx
+*.json
+.workbuddy/
+~\$*
+tmxmall-safari-aligner/Tmxmall Auto/
