@@ -54,7 +54,7 @@
   // DeepSeek 引擎（用户提供，替代浏览器内置模型，避免下载）
   const DS = {
     baseUrl: "https://api.deepseek.com/chat/completions",
-    apiKey: "sk-3c7941d75e994225b433e93166b016d0",
+    apiKey: "<请在 localStorage 配置>",
     model: "deepseek-chat"
   };
 
