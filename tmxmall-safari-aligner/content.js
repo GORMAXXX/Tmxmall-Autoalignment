@@ -51,10 +51,19 @@
     "en_parts 必须逐字来自原英文，按一个空格连接后必须还原原英文；无法可靠拆分时返回空数组。"
   ].join(" ");
 
-  // DeepSeek 引擎（用户提供，替代浏览器内置模型，避免下载）
+  // DeepSeek 引擎（替代浏览器内置模型，避免下载）
+  // API key 从 localStorage 读取（键 tmxmall_deepseek_api_key），首次使用前在控制台执行：
+  //   localStorage.setItem("tmxmall_deepseek_api_key", "sk-你的key")
+  // 不硬编码 key，避免公开仓库泄露。
+  function dsApiKey() {
+    try {
+      return localStorage.getItem("tmxmall_deepseek_api_key") || "";
+    } catch (_) {
+      return "";
+    }
+  }
   const DS = {
     baseUrl: "https://api.deepseek.com/chat/completions",
-    apiKey: "sk-3c7941d75e994225b433e93166b016d0",
     model: "deepseek-chat"
   };
 
@@ -72,7 +81,8 @@
     aiStatus: "unknown",
     aiPlans: new Map(),
     aiCalls: 0,
-    haltReason: null
+    haltReason: null,
+    phase: "zh"  // 两阶段：先 "zh" 只拆中文，再 "en" 按中文语义拆英文
   };
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -90,7 +100,7 @@
   }
 
   async function refreshAiStatus() {
-    if (!DS.apiKey) {
+    if (!dsApiKey()) {
       state.aiStatus = "unavailable";
       return state.aiStatus;
     }
@@ -103,7 +113,7 @@
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": "Bearer " + DS.apiKey
+        "Authorization": "Bearer " + dsApiKey()
       },
       body: JSON.stringify({
         model: DS.model,
@@ -730,7 +740,7 @@
 
   /* ---------------- 判定与执行 ---------------- */
 
-  async function analyzeRow(row, rows, index) {
+  async function analyzeRow(row, rows, index, phase) {
     const decision = {
       index,
       lineNo: row.lineNo,
@@ -756,6 +766,25 @@
       decision.status = "存疑";
       decision.category = "存疑";
       decision.reason = "中文为空但右栏有英文；无法归属，跳过不改动";
+      return decision;
+    }
+
+    // 阶段一（phase="zh"）：只拆中文，不碰英文、不做语义比对、不合并 ·、不处理标题行。
+    if (phase === "zh") {
+      const zhParts = splitZh(row.zh);
+      if (zhParts.length > 1) {
+        const zhPos = zhSplitPositions(row.zh);
+        decision.action = "split-both";
+        decision.category = "已拆分";
+        decision.confidence = 1;
+        decision.reason = "阶段一：中文按句号拆出首句（只拆中文侧，英文留待阶段二）";
+        decision.zhPos = [zhPos[0]];
+        decision.enPos = [];
+        decision.ai = false;
+        return decision;
+      }
+      // 单句中文：阶段一不做任何事。
+      decision.reason = "阶段一：单句中文无需拆分";
       return decision;
     }
 
@@ -931,7 +960,17 @@
           return decision;
         }
         if (match.relation === "none") {
-          // 英文与同行中文完全不对应：检索全表中文找对应行，用上移/下移归位，然后自动终止。
+          // 放宽标准：AI 判“不对应”时，先用锚点覆盖度重新比对，达 80% 即视为对应。
+          const cov = coverage(row.zh, row.en);
+          if (cov >= 0.8) {
+            decision.status = "已对齐";
+            decision.category = "已对齐";
+            decision.confidence = cov;
+            decision.reason = "AI 判不对应，但锚点覆盖度达 " + (cov * 100).toFixed(0) + "%（≥80%），放宽标准视为对应";
+            decision.ai = true;
+            return decision;
+          }
+          // 仍不足 80%：检索全表中文找对应行，用上移/下移归位，然后自动终止。
           const allZh = rows.map((r) => r.zh);
           const found = await askFindMatch(row.en, allZh);
           if (found && found.index >= 0 && found.index !== index && found.index < rows.length) {
@@ -940,7 +979,7 @@
             decision.targetIndex = found.index;
             decision.halt = true;
             decision.confidence = found.confidence;
-            decision.reason = "英文与同行中文不对应，检索到对应中文在第 " + (found.index + 1) + " 行，移动右栏归位后自动终止：" + found.reason;
+            decision.reason = "英文与同行中文不对应（覆盖 " + (cov * 100).toFixed(0) + "% < 80%），检索到对应中文在第 " + (found.index + 1) + " 行，移动右栏归位后自动终止：" + found.reason;
             decision.ai = true;
             return decision;
           }
@@ -949,7 +988,7 @@
           decision.category = "存疑";
           decision.halt = true;
           decision.confidence = match.confidence;
-          decision.reason = "英文与同行中文完全不对应，且全表未找到对应中文，自动终止待人工处理：" + match.reason;
+          decision.reason = "英文与同行中文完全不对应（覆盖 " + (cov * 100).toFixed(0) + "% < 80%），且全表未找到对应中文，自动终止待人工处理：" + match.reason;
           decision.ai = true;
           return decision;
         }
@@ -1160,10 +1199,13 @@
     state.running = true;
     state.cursor = 0;
     state.appliedCount = 0;
+    state.haltReason = null;
     await refreshAiStatus();
     updatePanel();
 
-    try {
+    const runPass = async (phase) => {
+      state.phase = phase;
+      state.cursor = 0;
       while (state.running) {
         const rows = readRows();
         if (state.cursor >= rows.length) break;
@@ -1174,12 +1216,11 @@
           state.cursor += 1;
           continue;
         }
-        const decision = await analyzeRow(row, rows, state.cursor);
+        const decision = await analyzeRow(row, rows, state.cursor, phase);
 
         // 自动终止：none 且已移动/未找到对应时，decision.halt=true。
         if (decision.halt) {
           if (decision.action && decision.action !== "none") {
-            // 先执行移动归位，再终止。
             await applyDecision(decision);
             state.appliedCount += 1;
           }
@@ -1194,7 +1235,7 @@
             before: decision.before
           });
           state.running = false;
-          break;
+          return false;
         }
 
         if (decision.status === "存疑") {
@@ -1227,13 +1268,26 @@
 
         if (state.appliedCount >= 2000) {
           log({ status: "存疑", category: "存疑", lineNo: decision.lineNo, action: "停止", reason: "达到单次运行操作上限 2000，需人工复核" });
-          break;
+          state.running = false;
+          return false;
         }
 
         const changed = await applyDecision(decision);
         state.appliedCount += 1;
         if (!changed) state.cursor += 1;
         await sleep(80);
+      }
+      return true;
+    };
+
+    try {
+      // 阶段一：先完成左边全部中文行拆分。
+      const zhDone = await runPass("zh");
+      if (!zhDone || !state.running) {
+        // 阶段一被终止或出错，不再进入阶段二。
+      } else {
+        // 阶段二：按每行中文语义拆英文。
+        await runPass("en");
       }
     } finally {
       state.running = false;
